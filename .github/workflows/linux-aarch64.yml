@@ -42,9 +42,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake ninja-build pkg-config \
             libdrm-dev:arm64 libgbm-dev:arm64 libegl-dev:arm64 libgles-dev:arm64 \
-            libx11-dev:arm64 libxext-dev:arm64 libxrandr-dev:arm64 libxi-dev:arm64 libxcursor-dev:arm64 \
-            libxkbcommon-dev:arm64 libwayland-dev:arm64 wayland-protocols libdecor-0-dev:arm64 \
-            libasound2-dev:arm64 libpulse-dev:arm64 libudev-dev:arm64
+            libasound2-dev:arm64 libudev-dev:arm64
 
       - name: Toolchain CMake croisee
         run: |
