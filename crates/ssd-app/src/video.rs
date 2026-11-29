@@ -250,7 +250,7 @@ impl Blit {
             .map_err(|e| anyhow::anyhow!("uploading the frame: {e}"))?;
         self.renderer.clear();
         self.renderer
-            .copy(&self.texture, None::<sdl3::rect::FRect>, None::<sdl3::rect::FRect>)
+            .copy(&self.texture, None::<sdl3::render::FRect>, None::<sdl3::render::FRect>)
             .map_err(|e| anyhow::anyhow!("blitting the frame: {e}"))?;
         self.renderer.present();
         Ok(())
@@ -273,7 +273,8 @@ impl Video {
             log::warn!("setting the minimum window size failed: {e}");
         }
 
-        let (width, height) = window_size(&window);
+        let (mut width, mut height) = window_size(&window);
+        let mut fullscreen = false;
         let (instance, surface, format, alpha_mode, device, queue, blit) = match open_gpu(&window) {
             Ok((instance, surface, adapter, device, queue)) => {
                 let capabilities = surface.get_capabilities(&adapter);
@@ -287,11 +288,16 @@ impl Video {
                 // A handheld's KMSDRM window has no native handle to give wgpu: the frames are
                 // drawn into a texture and SDL copies them to the screen.
                 log::warn!("this window gives wgpu no surface ({e:#}); SDL shows the frames");
+                // The panel is the only screen there is: the window takes its mode, so the frame
+                // is the size of the display.
+                if let Err(e) = window.set_fullscreen(true) {
+                    log::warn!("going fullscreen failed: {e}");
+                } else {
+                    fullscreen = true;
+                    (width, height) = window_size(&window);
+                }
                 let (instance, _adapter, device, queue) = open_headless()?;
-                let renderer = window
-                    .clone()
-                    .into_canvas()
-                    .map_err(|e| anyhow::anyhow!("creating the SDL renderer: {e}"))?;
+                let renderer = window.clone().into_canvas();
                 let format = wgpu::TextureFormat::Rgba8Unorm;
                 let blit = Blit::new(&device, format, renderer, (width, height))?;
                 (
@@ -335,7 +341,7 @@ impl Video {
             text_input,
             text_input_on: false,
             minimized: false,
-            fullscreen: false,
+            fullscreen,
             reconfigure: Reconfigure::default(),
             started: Instant::now(),
             window,
