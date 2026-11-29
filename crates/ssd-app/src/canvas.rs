@@ -137,7 +137,9 @@ pub fn backends_to_try() -> Vec<wgpu::Backends> {
             vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
         }
     } else {
-        vec![wgpu::Backends::PRIMARY]
+        // Vulkan first, then OpenGL: a handheld's Mali has no Vulkan in most firmwares, and
+        // `PRIMARY` does not include the OpenGL backend.
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
     }
 }
 
