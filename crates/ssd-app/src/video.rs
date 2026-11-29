@@ -8,6 +8,7 @@ use sdl3::clipboard::ClipboardUtil;
 use sdl3::event::Event;
 use sdl3::keyboard::TextInputUtil;
 use sdl3::mouse::{Cursor, SystemCursor};
+use sdl3::render::{Texture as BlitTexture, WindowCanvas};
 use sdl3::video::Window;
 use std::time::Instant;
 
@@ -111,6 +112,8 @@ pub struct Video {
     surface_config: wgpu::SurfaceConfiguration,
     /// Gone while the app is in the background on Android (its native window is lost); see [`Video::suspend`].
     surface: Option<wgpu::Surface<'static>>,
+    /// Set when the window has no wgpu surface: SDL shows the frames wgpu drew into a texture.
+    blit: Option<Blit>,
     instance: wgpu::Instance,
     cursors: Cursors,
     clipboard: ClipboardUtil,
@@ -178,6 +181,82 @@ fn open_gpu(window: &Window) -> anyhow::Result<Gpu> {
     Err(last)
 }
 
+/// The instance, adapter, device and queue of a backend that needs no surface: the frames are drawn
+/// into a texture and read back (see [`Blit`]).
+fn open_headless() -> anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let mut last = anyhow::anyhow!("no graphics backend to try");
+    for backend in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+        let instance = canvas::instance_on(backend);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }));
+        match adapter {
+            Ok(adapter) => {
+                let info = adapter.get_info();
+                log::info!("wgpu adapter {} ({:?}) without a surface", info.name, info.backend);
+                let (device, queue) = canvas::device(&adapter)?;
+                return Ok((instance, adapter, device, queue));
+            }
+            Err(e) => last = anyhow::anyhow!("{backend:?}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// The frames of a window SDL gives wgpu no handle for (the KMSDRM driver of a handheld): the frame
+/// is drawn into this texture, read back and handed to SDL's own renderer, which owns the screen.
+struct Blit {
+    target: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: (u32, u32),
+    texture: BlitTexture,
+    renderer: WindowCanvas,
+}
+
+impl Blit {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        renderer: WindowCanvas,
+        size: (u32, u32),
+    ) -> anyhow::Result<Self> {
+        let size = (size.0.max(1), size.1.max(1));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let texture = renderer
+            .create_texture_streaming(sdl3::pixels::PixelFormat::ABGR8888, size.0, size.1)
+            .map_err(|e| anyhow::anyhow!("creating the SDL texture: {e}"))?;
+        Ok(Self { target, view, size, texture, renderer })
+    }
+
+    /// Reads the frame drawn into the texture back and shows it in the window.
+    fn show(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> anyhow::Result<()> {
+        let (width, height) = self.size;
+        let pixels = crate::snapshot::read_texture(device, queue, &self.target, width, height)?;
+        self.texture
+            .update(None::<sdl3::rect::Rect>, &pixels, (width * 4) as usize)
+            .map_err(|e| anyhow::anyhow!("uploading the frame: {e}"))?;
+        self.renderer.clear();
+        self.renderer
+            .copy(&self.texture, None::<sdl3::rect::FRect>, None::<sdl3::rect::FRect>)
+            .map_err(|e| anyhow::anyhow!("blitting the frame: {e}"))?;
+        self.renderer.present();
+        Ok(())
+    }
+}
+
 fn window_size(window: &Window) -> (u32, u32) {
     window.size_in_pixels()
 }
@@ -194,12 +273,38 @@ impl Video {
             log::warn!("setting the minimum window size failed: {e}");
         }
 
-        let (instance, surface, adapter, device, queue) = open_gpu(&window)?;
-
-        let capabilities = surface.get_capabilities(&adapter);
-        let format =
-            pick_format(&capabilities.formats).context("the surface supports no format")?;
         let (width, height) = window_size(&window);
+        let (instance, surface, format, alpha_mode, device, queue, blit) = match open_gpu(&window) {
+            Ok((instance, surface, adapter, device, queue)) => {
+                let capabilities = surface.get_capabilities(&adapter);
+                let format =
+                    pick_format(&capabilities.formats).context("the surface supports no format")?;
+                let alpha_mode =
+                    capabilities.alpha_modes.first().copied().unwrap_or_default();
+                (instance, Some(surface), format, alpha_mode, device, queue, None)
+            }
+            Err(e) => {
+                // A handheld's KMSDRM window has no native handle to give wgpu: the frames are
+                // drawn into a texture and SDL copies them to the screen.
+                log::warn!("this window gives wgpu no surface ({e:#}); SDL shows the frames");
+                let (instance, _adapter, device, queue) = open_headless()?;
+                let renderer = window
+                    .clone()
+                    .into_canvas()
+                    .map_err(|e| anyhow::anyhow!("creating the SDL renderer: {e}"))?;
+                let format = wgpu::TextureFormat::Rgba8Unorm;
+                let blit = Blit::new(&device, format, renderer, (width, height))?;
+                (
+                    instance,
+                    None,
+                    format,
+                    wgpu::CompositeAlphaMode::Auto,
+                    device,
+                    queue,
+                    Some(blit),
+                )
+            }
+        };
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -209,10 +314,12 @@ impl Video {
             // The main loop paces the frames itself.
             present_mode: present_mode(false),
             desired_maximum_frame_latency: 1,
-            alpha_mode: capabilities.alpha_modes.first().copied().unwrap_or_default(),
+            alpha_mode,
             view_formats: vec![],
         };
-        surface.configure(&device, &surface_config);
+        if let Some(surface) = &surface {
+            surface.configure(&device, &surface_config);
+        }
         let canvas = Canvas::new(device, queue, format);
         // Text events only while a text field has the keyboard (see `present`).
         let text_input = video.text_input();
@@ -220,7 +327,8 @@ impl Video {
         Ok(Self {
             canvas,
             surface_config,
-            surface: Some(surface),
+            surface,
+            blit,
             instance,
             cursors: Cursors::default(),
             clipboard: video.clipboard(),
@@ -367,13 +475,23 @@ impl Video {
         if self.minimized || !should_render(size.0, size.1) {
             return Ok(());
         }
-        if self.surface.is_none() && !self.recreate_surface() {
+        if self.surface.is_none() && self.blit.is_none() && !self.recreate_surface() {
             return Ok(());
         }
         let raw =
             input.take_raw_input(self.geometry(), size, self.now(), self.canvas.max_texture_side());
         let pass = self.canvas.run(raw, views, ui);
         self.handle_platform_output(&pass.platform);
+
+        // Without a wgpu surface the frame goes through SDL, which owns the screen.
+        if let Some((view, size)) = self.blit.as_ref().map(|blit| (blit.view.clone(), blit.size)) {
+            self.canvas.paint(pass, &view, [size.0, size.1]);
+            if let Some(blit) = self.blit.as_mut() {
+                blit.show(self.canvas.device(), self.canvas.queue())?;
+            }
+            return Ok(());
+        }
+
         let Some(surface) = self.surface.as_ref() else { return Ok(()) };
 
         // The last texture was presented, so none is alive: the surface may be configured now.
