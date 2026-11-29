@@ -24,7 +24,7 @@ egui-wgpu = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 snes-config = { workspace = true }
-sdl3 = { workspace = true, features = ["build-from-source-static"] }
+sdl3 = { workspace = true, features = ["build-from-source-static", "unsafe_textures"] }
 pollster = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
