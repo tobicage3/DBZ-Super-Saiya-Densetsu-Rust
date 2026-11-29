@@ -275,13 +275,24 @@ impl Video {
 
         let (mut width, mut height) = window_size(&window);
         let mut fullscreen = false;
-        let (instance, surface, format, alpha_mode, device, queue, blit) = match open_gpu(&window) {
-            Ok((instance, surface, adapter, device, queue)) => {
+        // The sdl3 crate panics instead of failing when the video driver has no window handle to
+        // give wgpu (its KMSDRM driver, on a handheld), so the driver is asked first.
+        let driver = video.current_video_driver();
+        let gpu = if matches!(driver, "x11" | "wayland" | "windows" | "cocoa" | "uikit" | "android")
+        {
+            open_gpu(&window).and_then(|(instance, surface, adapter, device, queue)| {
                 let capabilities = surface.get_capabilities(&adapter);
                 let format =
                     pick_format(&capabilities.formats).context("the surface supports no format")?;
                 let alpha_mode =
                     capabilities.alpha_modes.first().copied().unwrap_or_default();
+                Ok((instance, surface, format, alpha_mode, device, queue))
+            })
+        } else {
+            Err(anyhow::anyhow!("the {driver} video driver gives wgpu no window handle"))
+        };
+        let (instance, surface, format, alpha_mode, device, queue, blit) = match gpu {
+            Ok((instance, surface, format, alpha_mode, device, queue)) => {
                 (instance, Some(surface), format, alpha_mode, device, queue, None)
             }
             Err(e) => {
